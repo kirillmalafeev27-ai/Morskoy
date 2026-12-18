@@ -6,7 +6,7 @@ const questionPool = Object.create(null);
 const audioQuestionPool = Object.create(null);
 const ttsAudioCache = new Map();
 
-const DEFAULT_MODELS = 'gpt-5.4,gpt-5.2,gpt-5,gpt-5-mini,gpt-4o,gpt-4o-mini';
+const DEFAULT_MODELS = 'gpt-6-luna,gpt-5.2,gpt-5,gpt-5-mini,gpt-4o,gpt-4o-mini';
 const AITUNNEL_MODELS = (process.env.AITUNNEL_MODELS || DEFAULT_MODELS)
   .split(',')
   .map((model) => model.trim())

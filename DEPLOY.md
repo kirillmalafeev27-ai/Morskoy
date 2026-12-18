@@ -66,7 +66,7 @@ Northflank не подставляет переменную `PORT` сам, по�
 
 | Переменная | По умолчанию | Зачем |
 | --- | --- | --- |
-| `AITUNNEL_MODELS` | `gpt-5.4,gpt-5.2,gpt-5,gpt-5-mini,gpt-4o,gpt-4o-mini` | список моделей через запятую; перебираются по порядку, пока одна не ответит |
+| `AITUNNEL_MODELS` | `gpt-6-luna,gpt-5.2,gpt-5,gpt-5-mini,gpt-4o,gpt-4o-mini` | список моделей через запятую; перебираются по порядку, пока одна не ответит |
 | `AI_BASE_URL` | `https://api.aitunnel.ru/v1` | другой OpenAI-совместимый эндпоинт |
 | `OPENAI_API_KEY` | — | используется, если `AITUNNEL_API_KEY` не задан |
 | `ELEVENLABS_API_KEY` | — | озвучка немецких фраз в аудиорежиме; без неё `/api/tts` отдаёт `503` |
