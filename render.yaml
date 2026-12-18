@@ -12,4 +12,4 @@ services:
       - key: AITUNNEL_API_KEY
         sync: false
       - key: AITUNNEL_MODEL
-        value: gpt-5.4
+        value: gpt-6-luna

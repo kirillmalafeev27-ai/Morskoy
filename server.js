@@ -12,7 +12,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 const hasAitunnelKey = Boolean(process.env.AITUNNEL_API_KEY);
 const aiApiKey = process.env.AITUNNEL_API_KEY || process.env.OPENAI_API_KEY || '';
 const aiBaseUrl = hasAitunnelKey ? 'https://api.aitunnel.ru/v1' : undefined;
-const aiModel = process.env.AITUNNEL_MODEL || process.env.OPENAI_MODEL || (hasAitunnelKey ? 'gpt-5.4' : 'gpt-4.1-mini');
+const aiModel = process.env.AITUNNEL_MODEL || process.env.OPENAI_MODEL || (hasAitunnelKey ? 'gpt-6-luna' : 'gpt-4.1-mini');
 let client = null;
 
 function getAiClient() {
