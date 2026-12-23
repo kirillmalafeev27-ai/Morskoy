@@ -11,8 +11,102 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 const hasAitunnelKey = Boolean(process.env.AITUNNEL_API_KEY);
 const aiApiKey = process.env.AITUNNEL_API_KEY || process.env.OPENAI_API_KEY || '';
-const aiBaseUrl = hasAitunnelKey ? 'https://api.aitunnel.ru/v1' : undefined;
-const aiModel = process.env.AITUNNEL_MODEL || process.env.OPENAI_MODEL || (hasAitunnelKey ? 'gpt-6-luna' : 'gpt-4.1-mini');
+const aiBaseUrl = process.env.AI_BASE_URL || (hasAitunnelKey ? 'https://api.aitunnel.ru/v1' : undefined);
+const aiModel = (process.env.AI_MODELS || process.env.AITUNNEL_MODELS || '').split(',').map((m) => m.trim()).filter(Boolean)[0]
+  || process.env.AI_MODEL || process.env.AITUNNEL_MODEL || process.env.OPENAI_MODEL
+  || (hasAitunnelKey ? 'gpt-6-luna' : 'gpt-4.1-mini');
+// ── Генерация: защита от лишних платных вызовов ──
+// AI_MODELS (или AITUNNEL_MODEL) — модель; по умолчанию gpt-6-luna.
+// SDK по умолчанию повторяет запрос после таймаута дважды, а AI Tunnel берёт деньги и за
+// оборванный вызов: maxRetries 0. reasoning_effort=low: без него gpt-5/gpt-6 рассуждают до
+// предела токенов и отвечают дольше таймаута.
+const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS || 90_000);
+const AI_REASONING_EFFORT = (() => {
+  const value = String(process.env.AI_REASONING_EFFORT ?? 'low').trim().toLowerCase();
+  return value && value !== 'off' ? value : null;
+})();
+// После AI_MAX_FAILURES платных неудач подряд (таймаут, пустой или нечитаемый ответ) генерация
+// встаёт на паузу AI_PAUSE_MS, каждая следующая вдвое дольше (до 6 ч); игра берёт встроенные вопросы.
+const AI_MAX_FAILURES = Math.max(1, Number(process.env.AI_MAX_FAILURES || 3));
+const AI_PAUSE_MS = Math.max(0, Number(process.env.AI_PAUSE_MS || 10 * 60_000));
+const aiGuard = { failures: 0, pauses: 0, pausedUntil: 0 };
+
+function notePaidFailure(reason) {
+  aiGuard.failures += 1;
+  if (aiGuard.failures < AI_MAX_FAILURES) return;
+  aiGuard.failures = 0;
+  aiGuard.pauses += 1;
+  const pauseMs = Math.min(AI_PAUSE_MS * 2 ** (aiGuard.pauses - 1), 6 * 60 * 60_000);
+  aiGuard.pausedUntil = Date.now() + pauseMs;
+  console.warn(`[ai] ${AI_MAX_FAILURES} paid failures in a row (last: ${reason}) — AI paused for ${Math.round(pauseMs / 60_000)} min`);
+}
+
+function notePaidSuccess() {
+  aiGuard.failures = 0;
+  aiGuard.pauses = 0;
+}
+
+function httpError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function answerSnippet(text, max = 1200) {
+  const flat = String(text || '').replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+async function requestQuestionsText(aiClient, prompt) {
+  const pausedFor = aiGuard.pausedUntil - Date.now();
+  if (pausedFor > 0) throw httpError(503, `AI paused after repeated failures, retry in ${Math.ceil(pausedFor / 60_000)} min`);
+
+  let effort = AI_REASONING_EFFORT;
+  for (;;) {
+    let completion;
+    try {
+      completion = await aiClient.chat.completions.create({
+        model: aiModel,
+        max_completion_tokens: 8192,
+        ...(effort ? { reasoning_effort: effort } : {}),
+        messages: [{ role: 'user', content: prompt }],
+      });
+    } catch (err) {
+      // Отказ с HTTP-статусом (400, 401, 404, 429…) не тарифицируется.
+      if (err?.status === 400 && effort && /reasoning/i.test(err.message || '')) {
+        effort = null;
+        continue;
+      }
+      if (typeof err?.status === 'number') throw httpError(502, `${aiModel}: HTTP ${err.status} ${err.message || ''}`.trim());
+      // Таймаут или обрыв: модель уже работала, вызов оплачен.
+      notePaidFailure(`${aiModel}: ${err?.message || err}`);
+      throw httpError(504, `${aiModel}: no answer within ${Math.round(AI_TIMEOUT_MS / 1000)} s (${err?.message || err})`);
+    }
+    const choice = completion.choices?.[0];
+    const content = String(choice?.message?.content || '').trim();
+    if (content) return content;
+    notePaidFailure(`${aiModel}: empty response`);
+    throw httpError(502, `${aiModel}: empty response (finish_reason: ${choice?.finish_reason || '?'})`);
+  }
+}
+
+// JSON-массив из ответа модели: без ```-ограды и пояснений вокруг; {"questions":[…]} тоже годится.
+function parseQuestionArray(text) {
+  const cleaned = String(text || '').replace(/^[ \t]*```[^\n]*$/gm, '').trim();
+  const candidates = [cleaned, (cleaned.match(/\[[\s\S]*\]/) || [])[0], (cleaned.match(/\{[\s\S]*\}/) || [])[0]];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const data = JSON.parse(candidate);
+      if (Array.isArray(data)) return data;
+      if (Array.isArray(data?.questions)) return data.questions;
+    } catch (_) {
+      // следующий вариант
+    }
+  }
+  return [];
+}
+
 let client = null;
 
 function getAiClient() {
@@ -20,6 +114,8 @@ function getAiClient() {
   if (!client) {
     client = new OpenAI({
       apiKey: aiApiKey,
+      timeout: AI_TIMEOUT_MS,
+      maxRetries: 0,
       ...(aiBaseUrl ? { baseURL: aiBaseUrl } : {}),
     });
   }
@@ -976,23 +1072,20 @@ Antworte NUR mit einem validen JSON-Array, KEIN Markdown, KEINE Erklärungen:
 [{"text":"Инструкция на русском","display":"Deutscher Text","options":["A","B","C","D"],"correct":0}]`;
 
   try {
-    const completion = await aiClient.chat.completions.create({
-      model: aiModel,
-      max_completion_tokens: 8192,
-      messages: [{ role: 'user', content: prompt }],
-    });
-
-    const text = completion.choices[0].message.content.trim();
-    let jsonStr = text;
-    const jsonMatch = text.match(/\[[\s\S]*\]/);
-    if (jsonMatch) jsonStr = jsonMatch[0];
-
-    const questions = JSON.parse(jsonStr);
+    const text = await requestQuestionsText(aiClient, prompt);
+    const questions = parseQuestionArray(text);
     const valid = questions.filter(q =>
-      q.text && q.display && Array.isArray(q.options) &&
+      q && q.text && q.display && Array.isArray(q.options) &&
       q.options.length === 4 && typeof q.correct === 'number' &&
       q.correct >= 0 && q.correct <= 3
     );
+
+    if (!valid.length) {
+      console.warn(`[quiz] ${grammarTopic} ${level}: unreadable AI answer: ${answerSnippet(text, 600)}`);
+      notePaidFailure('unreadable answer');
+      return res.status(502).json({ error: 'No valid questions in LLM response', detail: answerSnippet(text) });
+    }
+    notePaidSuccess();
 
     if (valid.length > questionsCount) {
       if (!questionPool[cacheKey]) questionPool[cacheKey] = [];
@@ -1002,7 +1095,7 @@ Antworte NUR mit einem validen JSON-Array, KEIN Markdown, KEINE Erklärungen:
     res.json({ questions: valid.slice(0, questionsCount) });
   } catch (err) {
     console.error('AI Tunnel API error:', err.message);
-    res.status(500).json({ error: 'Failed to generate questions', detail: err.message });
+    res.status(err.statusCode || 500).json({ error: 'Failed to generate questions', detail: err.message });
   }
 });
 
