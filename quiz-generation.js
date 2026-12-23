@@ -6,8 +6,8 @@ const questionPool = Object.create(null);
 const audioQuestionPool = Object.create(null);
 const ttsAudioCache = new Map();
 
-const DEFAULT_MODELS = 'gpt-6-luna,gpt-5.2,gpt-5,gpt-5-mini,gpt-4o,gpt-4o-mini';
-const AITUNNEL_MODELS = (process.env.AITUNNEL_MODELS || DEFAULT_MODELS)
+const DEFAULT_MODELS = 'gpt-6-luna';
+const AITUNNEL_MODELS = (process.env.AI_MODELS || process.env.AITUNNEL_MODELS || DEFAULT_MODELS)
   .split(',')
   .map((model) => model.trim())
   .filter(Boolean);
@@ -16,6 +16,38 @@ const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY || process.env.ELEVEN_
 const ELEVENLABS_VOICE_ID = process.env.ELEVENLABS_VOICE_ID || '21m00Tcm4TlvDq8ikWAM';
 const ELEVENLABS_MODEL_ID = process.env.ELEVENLABS_MODEL_ID || 'eleven_turbo_v2_5';
 const TTS_CACHE_LIMIT = Number(process.env.TTS_CACHE_LIMIT || 180);
+
+// Сколько ждать модель. Без таймаута зависший запрос держал соединение бесконечно.
+const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS || 90_000);
+// Глубина рассуждения для gpt-5/gpt-6 (reasoning_effort); 'off' — не передавать. Без неё модель
+// рассуждает до предела токенов: отвечает дольше таймаута, а вызов оплачивается целиком.
+const AI_REASONING_EFFORT = (() => {
+  const value = String(process.env.AI_REASONING_EFFORT ?? 'low').trim().toLowerCase();
+  return value && value !== 'off' ? value : null;
+})();
+
+// Предохранитель: после AI_MAX_FAILURES платных неудач подряд (таймаут, пустой или нечитаемый
+// ответ) сервер перестаёт обращаться к модели на AI_PAUSE_MS, каждая следующая пауза вдвое дольше
+// (до 6 ч). Игра в это время берёт встроенные вопросы, а запросы клиента ничего не стоят.
+// Раньше клиент просил новую партию на каждом вопросе, и каждый неудачный вызов оплачивался.
+const AI_MAX_FAILURES = Math.max(1, Number(process.env.AI_MAX_FAILURES || 3));
+const AI_PAUSE_MS = Math.max(0, Number(process.env.AI_PAUSE_MS || 10 * 60_000));
+const aiGuard = { failures: 0, pauses: 0, pausedUntil: 0 };
+
+function notePaidFailure(reason) {
+  aiGuard.failures += 1;
+  if (aiGuard.failures < AI_MAX_FAILURES) return;
+  aiGuard.failures = 0;
+  aiGuard.pauses += 1;
+  const pauseMs = Math.min(AI_PAUSE_MS * 2 ** (aiGuard.pauses - 1), 6 * 60 * 60_000);
+  aiGuard.pausedUntil = Date.now() + pauseMs;
+  console.warn(`[ai] ${AI_MAX_FAILURES} paid failures in a row (last: ${reason}) — AI paused for ${Math.round(pauseMs / 60_000)} min`);
+}
+
+function notePaidSuccess() {
+  aiGuard.failures = 0;
+  aiGuard.pauses = 0;
+}
 
 function aiKey() {
   return process.env.AITUNNEL_API_KEY || process.env.OPENAI_API_KEY || '';
@@ -61,55 +93,111 @@ function shuffle(items) {
  * wiederholen — Buchstabe UND Text. Stimmen beide nicht überein, war die Lösung
  * geraten, und die Aufgabe fliegt raus.
  */
+// ── Ответ модели: разбор с допуском отклонений от формата ──
+// Модели (gpt-6-luna в том числе) пишут задания не всегда «genau so»: с жирным шрифтом и
+// заголовками, «Lösungen:» с двоеточием, «1)» вместо «1.», ключом одной строкой. Раньше такой
+// ответ — уже оплаченный — целиком уходил в брак.
+function normalizeModelText(rawText) {
+  return String(rawText || '')
+    .replace(/\r/g, '')
+    .replace(/^[ \t]*```[^\n]*$/gm, '')
+    .replace(/\*\*|`/g, '')
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+    .replace(/^[ \t]*[-*•][ \t]+(?=\(?[ABCD][).:]|\d{1,2}[.)]\s)/gim, '')
+    .replace(/^[ \t]*Aufgabe[ \t]+(\d{1,2})[ \t]*(?:[:.)][ \t]*|$)/gim, '$1. ')
+    .trim();
+}
+
+// Начало раздела ответов. Строка «Antworten Sie …» в тексте задания им не считается.
+const SOLUTION_MARKER =
+  /\n[ \t]*(?:={2,}[ \t]*)?(?:LÖSUNGEN|LOESUNGEN|LÖSUNGSSCHLÜSSEL|LOESUNGSSCHLUESSEL|ANTWORTEN|ANTWORTSCHLÜSSEL|SCHLÜSSEL|SCHLUESSEL|KEYS)\b[ \t]*(?:\([^)\n]*\))?[ \t]*[:=]?[ \t]*(?:={2,})?(?=[ \t]*(?:\n|$|\d))/i;
+// «1: A = текст», «1. B) текст», «1 – C».
+const KEY_LINE =
+  /(?:^|\n)\s*(\d{1,2})\s*[.):=\-–—]\s*\(?([ABCD])\b\)?(?:\s*[=:\-–—]?\s*(.+?))?\s*(?=\n|$)/gi;
+// «1-A, 2-C, 3-B» одной строкой.
+const KEY_COMPACT = /(\d{1,2})\s*[.):=\-–—]\s*\(?([ABCD])\b/gi;
+// Решение в самом задании: «Lösung: C», «Richtige Antwort: B) текст». «Antwort: — Ja» — реплика.
+const INLINE_KEY =
+  /^(?:Lösung|Loesung|Richtige Antwort|Antwort)\s*:\s*\(?([ABCD])\b\)?(?:\s*[=:\-–—]?\s*(.+))?$/i;
+
+function makeAnswerKey(letter, answer) {
+  const index = answerLetterToIndex(letter);
+  if (index < 0) return null;
+  const answerText = String(answer || '').replace(/^\(?[ABCD]\)\s*/i, '').trim();
+  return { index, answerText: /^[,;]/.test(answerText) ? '' : answerText };
+}
+
+function readAnswerKeys(keysText) {
+  const keyMap = new Map();
+  for (const match of keysText.matchAll(KEY_LINE)) {
+    const key = makeAnswerKey(match[2], match[3]);
+    if (Number(match[1]) > 0 && key) keyMap.set(Number(match[1]), key);
+  }
+  for (const match of keysText.matchAll(KEY_COMPACT)) {
+    const key = makeAnswerKey(match[2], '');
+    if (Number(match[1]) > 0 && key && !keyMap.has(Number(match[1]))) keyMap.set(Number(match[1]), key);
+  }
+  return keyMap;
+}
+
+function inlineAnswerKey(lines) {
+  for (const line of lines) {
+    const match = line.match(INLINE_KEY);
+    if (match) return makeAnswerKey(match[1], match[2]);
+  }
+  return null;
+}
+
+// Начало ответа модели одной строкой — для журнала и ответа API.
+function answerSnippet(text, max = 1200) {
+  const flat = String(text || '').replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+
 function parseTextExercises(rawText, expectedCount) {
-  const text = String(rawText || '').replace(/\r/g, '').trim();
+  const text = normalizeModelText(rawText);
 
   const solutionMarker = text.match(
-    /\n\s*(?:={2,}\s*)?(?:LÖSUNGEN|LOESUNGEN|ANTWORTEN|SCHLÜSSEL|SCHLUESSEL|KEYS)(?:\s*={2,})?\s*\n/i
+    SOLUTION_MARKER
   );
-  if (!solutionMarker) return [];
+  // Без раздела ответов задания всё равно разбираются: ответ может стоять в задании.
+  const markerAt = solutionMarker ? solutionMarker.index : text.length;
 
   const tasksText = text
-    .slice(0, solutionMarker.index)
-    .replace(/^\s*(?:={2,}\s*)?AUFGABEN(?:\s*={2,})?\s*/i, '')
+    .slice(0, markerAt)
+    .replace(/^\s*(?:={2,}\s*)?AUFGABEN\b[ \t]*:?(?:\s*={2,})?\s*/i, '')
     .trim();
-  const keysText = text.slice(solutionMarker.index + solutionMarker[0].length).trim();
+  const keysText = (solutionMarker ? text.slice(markerAt + solutionMarker[0].length) : '').trim();
 
-  const keyMap = new Map();
-  const keyRegex = /(?:^|\n)\s*(\d{1,2})\s*[.):=-]\s*([ABCD])(?:\s*=\s*(.+?))?\s*(?=\n|$)/gi;
-  let keyMatch;
-  while ((keyMatch = keyRegex.exec(keysText))) {
-    const number = Number(keyMatch[1]);
-    const index = answerLetterToIndex(keyMatch[2]);
-    if (number > 0 && index >= 0) {
-      keyMap.set(number, { index, answerText: keyMatch[3] ? keyMatch[3].trim() : '' });
-    }
-  }
+  const keyMap = readAnswerKeys(keysText);
 
   const blocks = tasksText
-    .split(/\n(?=\s*\d{1,2}\.\s+)/)
+    .split(/\n(?=\s*\d{1,2}[.)]\s+)/)
     .map((block) => block.trim())
     .filter(Boolean);
 
   const parsed = [];
   for (const block of blocks) {
-    const numberMatch = block.match(/^\s*(\d{1,2})\.\s*(.*)$/m);
+    const numberMatch = block.match(/^\s*(\d{1,2})[.)]\s*(.*)$/m);
     if (!numberMatch) continue;
 
-    const key = keyMap.get(Number(numberMatch[1]));
-    if (!key) continue;
+    let key = keyMap.get(Number(numberMatch[1])) || null;
 
     const lines = block.split('\n').map((line) => line.trim()).filter(Boolean);
     const optionLines = [];
     const bodyLines = [];
     for (const line of lines) {
-      const optionMatch = line.match(/^([ABCD])[).:]\s*(.+)$/i);
+      const optionMatch = line.match(/^\(?([ABCD])[).:]\s*(.+)$/i);
       if (optionMatch) {
         optionLines.push({ label: optionMatch[1].toUpperCase(), value: optionMatch[2].trim() });
-      } else if (!/^\d{1,2}\.\s*$/.test(line)) {
-        bodyLines.push(line.replace(/^\d{1,2}\.\s*/, '').trim());
+      } else if (!/^\d{1,2}[.)]\s*$/.test(line)) {
+        bodyLines.push(line.replace(/^\d{1,2}[.)]\s*/, '').trim());
       }
     }
+
+    if (!key) key = inlineAnswerKey(bodyLines);
+    if (!key) continue;
 
     if (optionLines.length !== 4) continue;
     const options = ['A', 'B', 'C', 'D'].map(
@@ -325,6 +413,11 @@ Output only a JSON array, no Markdown:
 Write exactly ${questionsCount} objects now.`;
 }
 
+// Запрос к модели. Следующая модель из списка пробуется, только если эта отказала сразу
+// (HTTP-ошибка: модели нет, сервис недоступен) — такой отказ не тарифицируется. Если модель
+// приняла запрос, AI Tunnel берёт деньги за всё, что она сгенерировала, даже когда мы не дождались
+// ответа. Поэтому на таймауте, обрыве и пустом ответе перебор останавливается: следующая модель
+// стоила бы ещё столько же (раньше за один запрос уходило до пяти платных вызовов подряд).
 async function requestAiText(prompt, maxTokens, systemPrompt = '') {
   const key = aiKey();
   if (!key) {
@@ -333,43 +426,87 @@ async function requestAiText(prompt, maxTokens, systemPrompt = '') {
     throw error;
   }
 
+  const fail = (statusCode, message) => {
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    return error;
+  };
+
+  const pausedFor = aiGuard.pausedUntil - Date.now();
+  if (pausedFor > 0) {
+    throw fail(503, `AI paused after repeated failures, retry in ${Math.ceil(pausedFor / 60_000)} min`);
+  }
+
   const errors = [];
   for (const model of AITUNNEL_MODELS) {
-    try {
-      const response = await fetch(`${aiBaseUrl()}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model,
-          max_tokens: maxTokens,
-          messages: [
-            ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-            { role: 'user', content: prompt },
-          ],
-        }),
-      });
-
-      const bodyText = await response.text();
-      if (!response.ok) {
-        errors.push(`${model}: HTTP ${response.status} ${bodyText.slice(0, 220)}`);
-        continue;
+    // Рассуждающие модели не принимают max_tokens и просят max_completion_tokens; старые (gpt-4o)
+    // не знают reasoning_effort. На такой отказ (400, бесплатный) та же модель повторяется.
+    let tokenField = 'max_tokens';
+    let effort = AI_REASONING_EFFORT;
+    for (;;) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
+      let response;
+      let bodyText;
+      try {
+        response = await fetch(`${aiBaseUrl()}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model,
+            [tokenField]: maxTokens,
+            ...(effort ? { reasoning_effort: effort } : {}),
+            messages: [
+              ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+              { role: 'user', content: prompt },
+            ],
+          }),
+          signal: controller.signal,
+        });
+        bodyText = await response.text();
+      } catch (error) {
+        const reason = error?.name === 'AbortError'
+          ? `no answer within ${Math.round(AI_TIMEOUT_MS / 1000)} s`
+          : error?.message || String(error);
+        console.warn(`[ai] ${model}: ${reason} — stop, the call is already billed`);
+        notePaidFailure(`${model}: ${reason}`);
+        throw fail(504, `AI generation stopped at ${model}: ${reason}`);
+      } finally {
+        clearTimeout(timer);
       }
 
-      const data = JSON.parse(bodyText);
-      const content = data.choices?.[0]?.message?.content;
+      if (!response.ok) {
+        if (response.status === 400 && tokenField === 'max_tokens' && /max_completion_tokens/.test(bodyText)) {
+          tokenField = 'max_completion_tokens';
+          continue;
+        }
+        if (response.status === 400 && effort && /reasoning/i.test(bodyText)) {
+          effort = null;
+          continue;
+        }
+        errors.push(`${model}: HTTP ${response.status} ${bodyText.slice(0, 220)}`);
+        break;
+      }
+
+      let data;
+      try {
+        data = JSON.parse(bodyText);
+      } catch (_) {
+        notePaidFailure(`${model}: answer is not JSON`);
+        throw fail(502, `AI generation stopped at ${model}: answer is not JSON`);
+      }
+      const choice = data.choices?.[0];
+      const content = choice?.message?.content;
       if (content && content.trim()) return content.trim();
-      errors.push(`${model}: empty response`);
-    } catch (error) {
-      errors.push(`${model}: ${error?.message || String(error)}`);
+      notePaidFailure(`${model}: empty response`);
+      throw fail(502, `AI generation stopped at ${model}: empty response (finish_reason: ${choice?.finish_reason || '?'})`);
     }
   }
 
-  const error = new Error(`AI Tunnel: all models failed: ${errors.join(' | ')}`);
-  error.statusCode = 502;
-  throw error;
+  throw fail(502, `AI generation failed, every model refused: ${errors.join(' | ')}`);
 }
 
 function putTtsCache(key, entry) {
@@ -442,9 +579,11 @@ function installQuizRoutes(app) {
       }
 
       if (!questions.length) {
+        if (!parsed.length) console.warn(`[${label}] Antwort nicht lesbar: ${answerSnippet(text, 600)}`);
+        notePaidFailure('no usable tasks');
         return res.status(502).json({
           error: 'No valid questions in LLM response',
-          detail: rejected.slice(0, 5).join('; ') || 'Antwort ließ sich nicht parsen',
+          detail: rejected.slice(0, 5).join('; ') || `Antwort ließ sich nicht parsen: ${answerSnippet(text)}`,
         });
       }
 
@@ -453,6 +592,7 @@ function installQuizRoutes(app) {
         questionPool[cacheKey].push(...questions.slice(questionsCount));
       }
 
+      notePaidSuccess();
       res.json({ questions: questions.slice(0, questionsCount) });
     } catch (error) {
       res.status(error.statusCode || 502).json({ error: error.message || 'Failed to generate questions' });
@@ -490,7 +630,8 @@ function installQuizRoutes(app) {
         valid = pairs.map((pair) => formatAudioQuestion(pair, pairs, level, lexicalTopic)).filter(isValidQuestion);
       }
       if (!valid.length) {
-        return res.status(502).json({ error: 'No valid audio questions in LLM response' });
+        notePaidFailure('unreadable audio answer');
+        return res.status(502).json({ error: 'No valid audio questions in LLM response', detail: answerSnippet(text) });
       }
 
       if (valid.length > questionsCount) {
@@ -498,6 +639,7 @@ function installQuizRoutes(app) {
         audioQuestionPool[cacheKey].push(...valid.slice(questionsCount));
       }
 
+      notePaidSuccess();
       res.json({ questions: valid.slice(0, questionsCount) });
     } catch (error) {
       res.status(error.statusCode || 502).json({ error: error.message || 'Failed to generate audio questions' });

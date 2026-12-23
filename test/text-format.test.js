@@ -72,3 +72,35 @@ test('geparste Aufgaben überstehen die Batch-Prüfung', () => {
   assert.strictEqual(questions.length, 2);
   assert.strictEqual(questions[0].correct, 0);
 });
+
+// Модели пишут формат не всегда буква в букву. Оплаченный ответ не должен уходить в брак
+// из-за жирного шрифта, двоеточия после LÖSUNGEN или нумерации «1)».
+test('Abweichungen vom Format: Markdown, «Lösungen:», «1)», Aufzählungszeichen', () => {
+  const deviating = MODEL_ANSWER.replace('AUFGABEN', '**AUFGABEN**')
+    .replace('1. Format', '**Aufgabe 1**\nFormat')
+    .replace('2. Format', '2) Format')
+    .replace(/^([A-D]\) Der Turm)/gm, '- $1')
+    .replace('LÖSUNGEN', '### Lösungen:')
+    .replace('2: B = ', '2) B) ');
+  const parsed = parseTextExercises(deviating, 10);
+  assert.strictEqual(parsed.length, 2);
+  assert.strictEqual(parsed[0].correct, 0);
+  assert.strictEqual(parsed[1].correct, 1);
+  assert.strictEqual(parsed[1].correctAnswer, 'Der Turm, den man vom Bahnhof aus sehen kann, ist sehr alt.');
+});
+
+test('Schlüssel in einer Zeile «1-A, 2-B» und Lösung direkt in der Aufgabe', () => {
+  const compact = MODEL_ANSWER.slice(0, MODEL_ANSWER.indexOf('LÖSUNGEN')) + 'LÖSUNGEN: 1-A, 2-B';
+  assert.deepStrictEqual(parseTextExercises(compact, 10).map((q) => q.correct), [0, 1]);
+
+  const inline = MODEL_ANSWER.slice(0, MODEL_ANSWER.indexOf('LÖSUNGEN'))
+    .replace('D) Er hat vor, morgen früh aufstehen.', 'D) Er hat vor, morgen früh aufstehen.\nLösung: A')
+    .replace('D) Der Turm, den man kann vom Bahnhof aus sehen, ist sehr alt.',
+      'D) Der Turm, den man kann vom Bahnhof aus sehen, ist sehr alt.\nRichtige Antwort: B');
+  assert.deepStrictEqual(parseTextExercises(inline, 10).map((q) => q.correct), [0, 1]);
+});
+
+test('«Antworten Sie …» in der Anweisung ist kein Lösungsteil', () => {
+  const tricky = MODEL_ANSWER.replace('Anweisung: Соедини два предложения в одно.', 'Antworten Sie kurz.');
+  assert.strictEqual(parseTextExercises(tricky, 10).length, 2);
+});
